@@ -836,8 +836,19 @@ class AccountManager:
                         if legacy.exists():
                             # Upstream migrates ~/.config/colab-cli/token.json when
                             # its keyring is empty. Hide that file during new login
-                            # without moving, modifying, or deleting the original.
+                            # without moving, modifying, or deleting the original,
+                            # while keeping XDG/home-backed keyrings (e.g. keyrings.alt)
+                            # pointed at the real user directories.
+                            real_home = Path.home()
                             environment = os.environ.copy()
+                            if not environment.get("XDG_DATA_HOME"):
+                                environment["XDG_DATA_HOME"] = str(
+                                    real_home / ".local" / "share"
+                                )
+                            if not environment.get("XDG_CONFIG_HOME"):
+                                environment["XDG_CONFIG_HOME"] = str(
+                                    real_home / ".config"
+                                )
                             environment["HOME"] = isolated_home
                             environment["USERPROFILE"] = isolated_home
                             runner_options["env"] = environment

@@ -24,7 +24,11 @@ class FileKeyring(KeyringBackend):
 
     @property
     def path(self):
-        return Path(os.environ["FAKE_KEYRING_PATH"])
+        if path := os.environ.get("FAKE_KEYRING_PATH"):
+            return Path(path)
+        from keyring.util import platform_
+
+        return platform_.data_root() / "keyring.json"
 
     def _read(self):
         if not self.path.exists():

@@ -177,6 +177,80 @@ def test_add_with_legacy_file_uses_keyring_and_preserves_original_file(isolated_
     assert legacy.read_text() == original
 
 
+def test_add_with_legacy_file_preserves_xdg_home_backed_keyring(isolated_cli):
+    _, tmp_path, fake_colab = isolated_cli
+    executable = Path(sys.executable).with_name("colab-account")
+    env = os.environ.copy()
+    env.pop("XDG_DATA_HOME", None)
+    env.pop("XDG_CONFIG_HOME", None)
+    env.update(
+        {
+            "COLAB_ACCOUNT_CHANGER_CONFIG": str(tmp_path / "xdg-config.json"),
+            "FAKE_COLAB_LOGIN": str(tmp_path / "next-login.txt"),
+            "PYTHON_KEYRING_BACKEND": "fake_keyring_backend.FileKeyring",
+            "PYTHONPATH": os.pathsep.join(
+                filter(None, [str(Path(__file__).parent), env.get("PYTHONPATH")])
+            ),
+            "HOME": str(tmp_path / "home"),
+            "USERPROFILE": str(tmp_path / "home"),
+            "LOCALAPPDATA": str(tmp_path / "home" / ".local" / "share"),
+            "NO_COLOR": "1",
+            "TERM": "dumb",
+            "PATH": str(tmp_path / "bin"),
+        }
+    )
+    env.pop("FAKE_KEYRING_PATH", None)
+
+    assert (
+        subprocess.run(
+            [str(fake_colab), "--auth=oauth2", "whoami"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            [str(executable), "save", "personal", "--offline"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        ).returncode
+        == 0
+    )
+    legacy = tmp_path / "home/.config/colab-cli/token.json"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text('{"token": "stale-legacy"}')
+
+    (tmp_path / "next-login.txt").write_text("work")
+    added = subprocess.run(
+        [
+            str(executable),
+            "add",
+            "work",
+            "--offline",
+            "--colab-command",
+            str(fake_colab),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+
+    assert added.returncode == 0, added.stderr
+    assert json.loads((tmp_path / "xdg-config.json").read_text())["active_profile"] == (
+        "work"
+    )
+    assert legacy.read_text() == '{"token": "stale-legacy"}'
+
+
 def test_failed_new_login_restores_original_in_real_cli_process(isolated_cli):
     invoke, tmp_path, fake_colab = isolated_cli
     assert invoke("--auth=oauth2", "whoami", colab=True).returncode == 0
