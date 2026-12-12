@@ -52,6 +52,8 @@ class Env:
         )
         colab.chmod(0o700)
         self.environment = os.environ.copy()
+        self.environment.pop("COLAB_CLI_ASSIGN_RETRIES", None)
+        self.environment.pop("COLAB_CLI_REQUEST_TIMEOUT", None)
         self.environment.update(
             {
                 "COLAB_ACCOUNT_CHANGER_CONFIG": str(self.config),
@@ -1667,3 +1669,331 @@ def test_empty_pool_busy_inspection_is_incomplete(env):
     inspection = json.loads(result.stdout)["server_inspection"]
     assert inspection["complete"] is False
     assert inspection["skipped_reason"]
+
+
+def test_new_single_attempt_env_scoping_and_passthrough(env):
+    help_result = env.pool("new", "--help")
+    assert help_result.returncode == 0
+    assert "--single-attempt" in help_result.stdout
+    assert "--no-single-attempt" not in help_result.stdout
+    assert "COLAB_CLI_ASSIGN_RETRIES=0" in flat(help_result.stdout)
+
+    assert env.pool("primary", "alpha").returncode == 0
+
+    # Default (unset) and inherited caller env are preserved without the flag.
+    default = env.pool("new", "node-default", "--cached", "--", "--gpu", "g4")
+    assert default.returncode == 0, default.stderr
+    default_new = env.calls()[-1]
+    assert default_new["subcommand"] == "new"
+    assert default_new["args"] == ["--gpu", "g4"]
+    assert default_new["assign_retries"] is None
+    assert default_new["request_timeout"] is None
+
+    inherited = env.pool(
+        "new",
+        "node-inherited",
+        "--cached",
+        "--",
+        "--gpu",
+        "t4",
+        extra_env={
+            "COLAB_CLI_ASSIGN_RETRIES": "2",
+            "COLAB_CLI_REQUEST_TIMEOUT": "180",
+        },
+    )
+    assert inherited.returncode == 0, inherited.stderr
+    inherited_new = env.calls()[-1]
+    assert inherited_new["assign_retries"] == "2"
+    assert inherited_new["request_timeout"] == "180"
+
+    # --single-attempt sets COLAB_CLI_ASSIGN_RETRIES=0 only on 'colab new'.
+    before = len(env.calls())
+    single = env.pool(
+        "new",
+        "--single-attempt",
+        "node-single",
+        "--cached",
+        "--",
+        "--gpu",
+        "g4",
+        "--high-mem",
+        extra_env={
+            "COLAB_CLI_ASSIGN_RETRIES": "5",
+            "COLAB_CLI_REQUEST_TIMEOUT": "180",
+        },
+    )
+    assert single.returncode == 0, single.stderr
+    single_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in single_calls] == ["sessions", "new"]
+    assert single_calls[0]["assign_retries"] == "5"
+    assert single_calls[1]["assign_retries"] == "0"
+    assert single_calls[1]["request_timeout"] == "180"
+    assert single_calls[1]["args"] == ["--gpu", "g4", "--high-mem"]
+    assert env.registry()["sessions"]["node-single"]["hardware"] == "g4"
+
+    # Equivalent 'colab-account pool new --single-attempt' keeps account routing.
+    before = len(env.calls())
+    via_main = subprocess.run(
+        [
+            Path(sys.executable).with_name("colab-account"),
+            "pool",
+            "--offline",
+            "new",
+            "--single-attempt",
+            "node-beta",
+            "--cached",
+            "--account",
+            "beta",
+            "--allow-other-account",
+            "--",
+            "--gpu",
+            "t4",
+        ],
+        env=env.environment,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    env.outputs.append(via_main.stdout + via_main.stderr)
+    assert via_main.returncode == 0, via_main.stderr
+    main_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in main_calls] == ["sessions", "new"]
+    assert main_calls[0]["assign_retries"] is None
+    assert main_calls[1]["assign_retries"] == "0"
+    assert main_calls[1]["args"] == ["--gpu", "t4"]
+    assert env.registry()["sessions"]["node-beta"]["account"] == "beta"
+    assert env.registry()["primary"] == "alpha"
+
+    # Subsequent commands and '-- --single-attempt' after '--' see no override.
+    used = env.pool("exec", "node-single", input="1")
+    assert used.returncode == 0, used.stderr
+    assert env.calls()[-1]["assign_retries"] is None
+
+    literal = env.pool(
+        "new", "node-literal", "--cached", "--", "--single-attempt", "--gpu", "t4"
+    )
+    assert literal.returncode == 0, literal.stderr
+    literal_new = env.calls()[-1]
+    assert literal_new["args"] == ["--single-attempt", "--gpu", "t4"]
+    assert literal_new["assign_retries"] is None
+
+
+def test_new_single_attempt_if_missing_reuses_and_recreates(env):
+    created(env, "node-a", "alpha", "--gpu", "g4")
+    cmd = [
+        "new",
+        "--if-missing",
+        "--single-attempt",
+        "node-a",
+        "--cached",
+        "--account",
+        "alpha",
+        "--",
+        "--gpu",
+        "g4",
+    ]
+
+    before = len(env.calls())
+    reused = env.pool(*cmd)
+    assert reused.returncode == 0, reused.stderr
+    assert "node-a already exists on account alpha" in flat(reused.stdout)
+    reuse_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in reuse_calls] == ["sessions"]
+    assert reuse_calls[0]["assign_retries"] is None
+
+    server = env.server_state()
+    del server["alpha"]["ep-node-a-alpha"]
+    env.server.write_text(json.dumps(server))
+
+    before = len(env.calls())
+    recreated = env.pool(*cmd)
+    assert recreated.returncode == 0, recreated.stderr
+    recreate_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in recreate_calls] == [
+        "sessions",
+        "sessions",
+        "new",
+    ]
+    assert [call["assign_retries"] for call in recreate_calls] == [None, None, "0"]
+    assert recreate_calls[-1]["args"] == ["--gpu", "g4"]
+    assert env.registry()["sessions"]["node-a"]["account"] == "alpha"
+
+
+def test_new_single_attempt_preserves_503_412_and_partial_cleanup(env):
+    assert env.pool("primary", "alpha").returncode == 0
+
+    # Temporary 503 unavailability: default retries vs --single-attempt.
+    before = len(env.calls())
+    default_503 = env.pool(
+        "new",
+        "node-503",
+        "--cached",
+        "--",
+        "--gpu",
+        "g4",
+        extra_env={"FAKE_COLAB_UNAVAILABLE": "alpha"},
+    )
+    assert default_503.returncode == 1
+    assert "HTTP 503" in default_503.stderr
+    assert "attempts=4" in default_503.stderr
+    default_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in default_calls] == [
+        "sessions",
+        "new",
+        "sessions",
+    ]
+    assert [call["assign_retries"] for call in default_calls] == [None, None, None]
+
+    before = len(env.calls())
+    single_503 = env.pool(
+        "new",
+        "--single-attempt",
+        "node-503",
+        "--cached",
+        "--",
+        "--gpu",
+        "g4",
+        extra_env={"FAKE_COLAB_UNAVAILABLE": "alpha"},
+    )
+    assert single_503.returncode == 1
+    assert "HTTP 503" in single_503.stderr
+    assert "attempts=1" in single_503.stderr
+    single_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in single_calls] == [
+        "sessions",
+        "new",
+        "sessions",
+    ]
+    assert [call["assign_retries"] for call in single_calls] == [None, "0", None]
+    assert env.registry()["sessions"] == {}
+
+    # Partial allocation failure still releases the VM without env leakage.
+    before = len(env.calls())
+    partial = env.pool(
+        "new",
+        "--single-attempt",
+        "node-partial",
+        "--cached",
+        "--",
+        "--gpu",
+        "g4",
+        extra_env={"FAKE_COLAB_NEW_FAIL_AFTER_ASSIGN": "1"},
+    )
+    assert partial.returncode == 1
+    assert "released and verified gone" in flat(partial.stderr)
+    partial_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in partial_calls] == [
+        "sessions",
+        "new",
+        "stop",
+        "sessions",
+    ]
+    assert [call["assign_retries"] for call in partial_calls] == [
+        None,
+        "0",
+        None,
+        None,
+    ]
+    assert env.server_state()["alpha"] == {}
+    assert env.registry()["sessions"] == {}
+
+    # HTTP 412 refusal still exits 69 and does not switch accounts.
+    before = len(env.calls())
+    refused = env.pool(
+        "new",
+        "--single-attempt",
+        "node-412",
+        "--cached",
+        "--",
+        "--gpu",
+        "g4",
+        extra_env={"FAKE_COLAB_REFUSE": "alpha"},
+    )
+    assert refused.returncode == 69
+    refused_calls = env.calls()[before:]
+    assert [call["subcommand"] for call in refused_calls] == [
+        "sessions",
+        "new",
+        "sessions",
+    ]
+    assert [call["assign_retries"] for call in refused_calls] == [None, "0", None]
+    assert env.registry()["primary"] == "alpha"
+    assert lock_holders(env) == []
+
+
+@pytest.mark.parametrize("caller_retries", [None, "4"])
+def test_create_single_attempt_does_not_mutate_caller_env(
+    manager, credentials, mocker, monkeypatch, caller_retries
+):
+    token = make_token("alpha")
+    credentials.write_profile("alpha", token)
+    credentials.write_colab(token)
+    now = "2026-01-01T00:00:00+00:00"
+    manager.config.save(
+        {
+            "version": 1,
+            "active_profile": "alpha",
+            "profiles": {
+                "alpha": {
+                    "email": "alpha@example.com",
+                    "created_at": now,
+                    "updated_at": now,
+                    "token_sha256": token_fingerprint(token),
+                }
+            },
+        }
+    )
+    manager.usage_service = mocker.Mock()
+    manager.usage_service.fetch.return_value = Usage(50.0, 0.0, 0)
+    if caller_retries is None:
+        monkeypatch.delenv("COLAB_CLI_ASSIGN_RETRIES", raising=False)
+    else:
+        monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", caller_retries)
+    monkeypatch.setenv("COLAB_CLI_REQUEST_TIMEOUT", "180")
+
+    seen = []
+
+    def fake_runner(command, **kwargs):
+        seen.append(
+            (command, kwargs.get("env"), os.environ.get("COLAB_CLI_ASSIGN_RETRIES"))
+        )
+        config_path = Path(command[2])
+        if command[3] == "sessions":
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout="[colab] No active sessions found on server.\n",
+                stderr="",
+            )
+        name = command[command.index("-s") + 1]
+        records = json.loads(config_path.read_text()) if config_path.exists() else {}
+        records[name] = {
+            "name": name,
+            "endpoint": f"ep-{name}",
+            "token": "proxy-secret-token",
+            "url": "https://proxy.invalid",
+        }
+        config_path.write_text(json.dumps(records))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    pool = ColabPool(manager, verify=False, runner=fake_runner)
+    pool.set_primary("alpha")
+
+    pool.create("node-default", ["--gpu", "g4"], refresh=False)
+    pool.create("node-single", ["--gpu", "g4"], refresh=False, single_attempt=True)
+
+    assert os.environ.get("COLAB_CLI_ASSIGN_RETRIES") == caller_retries
+    assert os.environ.get("COLAB_CLI_REQUEST_TIMEOUT") == "180"
+    assert [cmd[3] for cmd, _, _ in seen] == ["sessions", "new", "sessions", "new"]
+    assert [parent_val for _, _, parent_val in seen] == [caller_retries] * 4
+    assert seen[0][1] is None
+    assert seen[1][1] is None
+    assert seen[2][1] is None
+    child_env = seen[3][1]
+    assert child_env is not None
+    assert child_env is not os.environ
+    assert child_env["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+    assert child_env["COLAB_CLI_REQUEST_TIMEOUT"] == "180"
+    manager.runner.assert_not_called()

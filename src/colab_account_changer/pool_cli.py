@@ -143,6 +143,18 @@ def new(
             help="Allow --account to name a non-primary (but enabled) account.",
         ),
     ] = False,
+    single_attempt: Annotated[
+        bool,
+        typer.Option(
+            "--single-attempt",
+            help=(
+                "Pass COLAB_CLI_ASSIGN_RETRIES=0 to this 'colab new' call so "
+                "supported Colab CLI versions skip assignment POST retries "
+                "under the lock (other CLIs ignore it; request timeout "
+                "unchanged)."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Create a session on the pool's primary account and register it.
 
@@ -161,6 +173,7 @@ def new(
         refresh=not cached,
         if_missing=if_missing,
         allow_other_account=allow_other_account,
+        single_attempt=single_attempt,
     )
     if selection.existing:
         console.print(
