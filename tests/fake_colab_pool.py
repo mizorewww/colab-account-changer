@@ -18,6 +18,9 @@ Failure switches (environment variables):
   its record, then exits 1.
 - ``FAKE_COLAB_NEW_NO_RECORD=1``: ``new`` allocates the VM, writes no record,
   and exits 0.
+- ``FAKE_COLAB_UNAVAILABLE=ACCOUNT[,...]``: ``new`` fails with HTTP 503 and
+  reports the attempt count implied by ``COLAB_CLI_ASSIGN_RETRIES`` (default 3
+  retries, i.e. 4 attempts).
 """
 
 import json
@@ -60,8 +63,17 @@ def main() -> int:
     auth_failed = account in os.environ.get("FAKE_COLAB_AUTH_FAIL", "").split(",")
     if subcommand == "new":
         refused = os.environ.get("FAKE_COLAB_REFUSE", "").split(",")
+        unavailable = os.environ.get("FAKE_COLAB_UNAVAILABLE", "").split(",")
         if account in refused:
             print("[colab] Allocation refused (precondition failed).", file=sys.stderr)
+            code = 1
+        elif account in unavailable:
+            retries = max(0, int(os.environ.get("COLAB_CLI_ASSIGN_RETRIES", "3")))
+            print(
+                "[colab] Backend returned HTTP 503 while allocating runtime "
+                f"(attempts={retries + 1}).",
+                file=sys.stderr,
+            )
             code = 1
         else:
             hardware = (
@@ -164,6 +176,8 @@ def main() -> int:
                     "name": name,
                     "args": rest,
                     "config": str(config),
+                    "assign_retries": os.environ.get("COLAB_CLI_ASSIGN_RETRIES"),
+                    "request_timeout": os.environ.get("COLAB_CLI_REQUEST_TIMEOUT"),
                     "start": started,
                     "end": time.time(),
                 }

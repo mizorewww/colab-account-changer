@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -108,6 +108,9 @@ NO_SESSIONS_MESSAGE = "No active sessions found on server"
 EMPTY_CONFIRM_ATTEMPTS = 2
 EMPTY_CONFIRM_RETRY_DELAY = 1.5
 STATE_LOCK_TIMEOUT = 30.0
+# Honored by google-colab-cli (>= 0.7.5) to cap POST retries on 502/503/504 and
+# ReadTimeout during ``colab new``. Older or alternative CLIs ignore it.
+ASSIGN_RETRIES_ENV = "COLAB_CLI_ASSIGN_RETRIES"
 
 
 def default_registry() -> dict[str, Any]:
@@ -486,6 +489,7 @@ class ColabPool:
         *,
         capture: str | None = None,
         interactive: bool = True,
+        env_overrides: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         options: dict[str, Any] = {"check": False, "text": True}
         if not interactive:
@@ -497,6 +501,8 @@ class ColabPool:
             options["stderr"] = subprocess.PIPE
         elif capture == "both":
             options["capture_output"] = True
+        if env_overrides:
+            options["env"] = {**os.environ, **env_overrides}
         try:
             return self.runner(
                 [self.colab_command, "--config", str(config), *args], **options
@@ -899,13 +905,18 @@ class ColabPool:
         refresh: bool = True,
         if_missing: bool = False,
         allow_other_account: bool = False,
+        single_attempt: bool = False,
     ) -> tuple[PoolSession, Selection]:
         """Create and register a session, or with ``if_missing`` reuse it.
 
         With ``if_missing``, a registered session whose endpoint is still
         assigned is returned unchanged (``Selection.existing``); one confirmed
-        gone is cleaned up and created again. Pool limits are enforced before
-        anything is allocated.
+        gone is cleaned up and created again. With ``single_attempt``, only the
+        ``colab new`` subprocess receives ``COLAB_CLI_ASSIGN_RETRIES=0`` so
+        supported Colab CLI versions skip assignment POST retries under the
+        lock without changing the caller environment or request timeout; CLIs
+        that do not read that variable ignore it. Pool limits are enforced
+        before anything is allocated.
         """
         name = validate_session_name(name)
         with self.hold(f"new {name}"):
@@ -968,9 +979,13 @@ class ColabPool:
                 "hardware": hardware_from_args(args),
                 "created_at": _now(),
             }
+            env_overrides = {ASSIGN_RETRIES_ENV: "0"} if single_attempt else None
             try:
                 result = self._colab(
-                    config, ["new", "-s", name, *args], capture="stderr"
+                    config,
+                    ["new", "-s", name, *args],
+                    capture="stderr",
+                    env_overrides=env_overrides,
                 )
             except KeyboardInterrupt:
                 # The VM may already be allocated: keep it managed if recorded.

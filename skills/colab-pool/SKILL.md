@@ -10,7 +10,7 @@ description: Run Google Colab sessions across several accounts with `colab-pool`
 ## Workflow
 
 1. Prepare code and launch scripts first, then `colab-pool new NAME --gpu g4` and upload/exec right away. Idle VMs burn compute units.
-2. Prefer `colab-pool new --if-missing NAME ...` in scripts: exit 0 if the session is registered and alive.
+2. Prefer `colab-pool new --if-missing NAME ...` in scripts: exit 0 if the session is registered and alive. Add `--single-attempt` (before `--` when separating `colab new` flags) to pass `COLAB_CLI_ASSIGN_RETRIES=0` only to that `colab new` call so `google-colab-cli >= 0.7.5` skips assignment POST retries on 502/503/504 or read timeout and avoids long exclusive lock holds (request timeout is unchanged; older or other CLIs ignore it).
 3. Run: `colab-pool exec NAME -f script.py`. Pass Colab arguments directly after the name; do not insert `--`.
 4. Stop when done: `colab-pool stop NAME`. `colab-pool stop-all --yes` stops everything on every account (unsaved work is lost).
 5. Check state: `colab-pool list` (balances plus live instances per account; `--json` for machines).
